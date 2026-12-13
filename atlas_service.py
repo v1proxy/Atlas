@@ -5,7 +5,7 @@
 # With "mode": "cloud" the same service runs on an always-on Linux server: files are read and changed in the
 # cloud drives through rclone (rfs.py), there is no folder of links, and tags, corrections and settings are shared
 # with the PC through the state folder.
-import os, sys, json, time, threading, traceback, socket, mimetypes, html
+import os, re, sys, json, time, threading, traceback, socket, mimetypes, html
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlsplit, parse_qs, unquote
 
@@ -131,8 +131,43 @@ def push_state():
 SYNC = threading.Lock()
 
 
+# ---- Claude's pause switch -------------------------------------------------------------------------
+# The Claude process tracker on the PC (a small PowerShell job, launcher/README.md) pauses and resumes the jobs Claude
+# runs there. Its switch is kept here, on the always-on server, so Pause all on the phone or in the dashboard reaches the
+# PC with nothing in between; through a marker folder in Google Drive a pause was lost while Drive for desktop was
+# closed (2026-11-29). The tracker signs in as a device of its own that can only use these addresses: it reads the
+# switch every few seconds and sends its numbers every 2 minutes, and right after it pauses or resumes.
+CLAUDE = os.path.join(HERE, "claude.json")              # {"control": {want, at, by, why}, "numbers": {...}, "received"}
+CLAUDE_LOCK = threading.Lock()
+TRACKER_UA = re.compile(r"\bClaudeProcessTracker/\d+ \(([A-Za-z0-9][\w.-]{0,39})\)")
+TRACKER_PATHS = {"/api/claude", "/api/claude/control", "/api/claude/numbers", "/api/whoami"}
+
+
+def utc_now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def claude_load():
+    try: d = json.load(open(CLAUDE, encoding="utf-8"))
+    except Exception: d = {}
+    return d if isinstance(d, dict) else {}
+
+
+def claude_save(d):
+    tmp = CLAUDE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f: json.dump(d, f, ensure_ascii=False)
+    os.replace(tmp, CLAUDE)
+
+
+def claude_control(d):
+    c = d.get("control")
+    return c if isinstance(c, dict) and c.get("want") in ("paused", "running") else {"want": "running", "at": None, "by": None}
+
+
 def device_label(ua):
     ua = ua or ""
+    m = TRACKER_UA.search(ua)
+    if m: return "Claude tracker on " + m.group(1)
     if "AtlasLauncher" in ua: return "Android launcher"
     for k, v in (("Android", "Android phone"), ("iPhone", "iPhone"), ("iPad", "iPad"), ("Windows", "Windows browser"), ("Mac", "Mac")):
         if k in ua: return v
@@ -321,7 +356,8 @@ class Handler(BaseHTTPRequestHandler):
             if sec.device(self.headers.get("Cookie")): return self._enter(None)   # already unlocked: never spend a code again
             if sec.throttled(): return self._locked("Too many attempts. Wait a minute.", 429)
             if sec.use_pair_code(q.get("code", "")):
-                return self._enter(sec.new_device(device_label(self.headers.get("User-Agent")), "phone"))
+                ua = self.headers.get("User-Agent")
+                return self._enter(sec.new_device(device_label(ua), "tracker" if TRACKER_UA.search(ua or "") else "phone"))
             sec.failed(); return self._locked("This pairing code has expired or was already used. Make a new one on the PC.", 403)
         dev = sec.device(self.headers.get("Cookie"))
         if not dev:
@@ -329,6 +365,7 @@ class Handler(BaseHTTPRequestHandler):
                 if cfg.CLOUD: return self._locked("Enter the pairing code you were given for this device.")
                 return self._locked("On the PC, open Atlas from the Start menu. To use a phone, pair it from Atlas on the PC: Devices, then Pair a phone.")
             return self._json(401, {"error": "sign in first"})
+        if dev["kind"] == "tracker" and p not in TRACKER_PATHS: return self._json(403, {"error": "this device only reports Claude's jobs"})
         self.dev = dev
         try:
             if p in ("/", "/index.html"):
@@ -349,6 +386,11 @@ class Handler(BaseHTTPRequestHandler):
                 rp = os.path.join(LAUNCHER_DIR, "atlas-launcher.apk")
                 if not os.path.isfile(rp): return self._json(404, {"error": "no launcher build here"})
                 fo.log(f"{dev['name']}#{dev['id']}", "launcher-download", rp); return self._apk(rp)
+            if p == "/api/claude":                               # the switch and the tracker's latest numbers, for the phone
+                d = claude_load()
+                return self._json(200, {"control": claude_control(d), "numbers": d.get("numbers"), "received": d.get("received"), "now": utc_now()})
+            if p == "/api/claude/control":                       # the switch alone, for the tracker's frequent look
+                return self._json(200, {"control": claude_control(claude_load()), "now": utc_now()})
             if p == "/api/whoami": return self._json(200, {"name": dev["name"], "kind": dev["kind"], "local": self._local(), "tailscale": sec.ts_name(), "server": cfg.CLOUD}, self._renew())
             if p == "/api/ls": return self._json(200, fo.listdir(q.get("path", "")))
             if p == "/api/text": return self._json(200, fo.text(q.get("path", "")))
@@ -399,6 +441,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(403, {"error": "refused"})
         dev = sec.device(self.headers.get("Cookie"))
         if not dev: return self._json(401, {"error": "sign in first"})
+        if dev["kind"] == "tracker" and urlsplit(self.path).path not in TRACKER_PATHS: return self._json(403, {"error": "this device only reports Claude's jobs"})
         try:
             n = int(self.headers.get("Content-Length", "0") or 0)
             if n > 1_000_000: return self._json(413, {"error": "too large"})
@@ -454,6 +497,25 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError: pass
                 with open(clog, "a", encoding="utf-8") as f: f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')}  {who}  {line}\n")
                 return self._json(200, {"ok": True})
+            if p == "/api/claude":                               # Pause all and Resume all: the phone, the dashboard or the tracker
+                want = body.get("want")
+                if want not in ("paused", "running"): return self._json(400, {"error": "want is paused or running"})
+                why = body.get("why") if body.get("why") == "restart" and dev["kind"] == "tracker" else None
+                with CLAUDE_LOCK:
+                    d = claude_load(); cur = claude_control(d)
+                    if "if_at" in body and body["if_at"] != cur.get("at"):        # someone pressed meanwhile: theirs stands
+                        return self._json(409, {"error": "the switch changed meanwhile", "control": cur, "now": utc_now()})
+                    if want != cur["want"]:                       # pressing it again keeps the first press's time
+                        d["control"] = cur = {"want": want, "at": utc_now(), "by": dev["name"], **({"why": why} if why else {})}
+                        claude_save(d); fo.log(who, "claude-" + want, why or "")
+                return self._json(200, {"control": cur, "now": utc_now()})
+            if p == "/api/claude/numbers":                       # the tracker's numbers, kept until the next ones
+                if dev["kind"] != "tracker": return self._json(403, {"error": "only the Claude process tracker sends numbers"})
+                nums = body.get("numbers")
+                if not isinstance(nums, dict): return self._json(400, {"error": "bad numbers"})
+                with CLAUDE_LOCK:
+                    d = claude_load(); d["numbers"], d["received"] = nums, utc_now(); claude_save(d)
+                return self._json(200, {"control": claude_control(d), "now": utc_now()})
             if p == "/rescan":
                 if not STATUS["running"]: threading.Thread(target=cycle, daemon=True).start()
                 return self._json(200, {"ok": True})
