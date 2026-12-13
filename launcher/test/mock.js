@@ -65,16 +65,23 @@
       { name: "Telegram", opts: [o("Message", "chat", row(21, "org.telegram.messenger.android", "profile")), o("Call", "voice", row(22, "org.telegram.messenger.android", "call"))] }] },
     { id: 3, key: "k3", name: "Grace Hopper", sub: "grace@example.com", apps: [mail("grace@example.com")] },
   ];
-  // What the PC's Claude process tracker saves every 2 minutes (G:\\My Drive\\.atlas\\claude-processes.json): made up.
-  // Pause all (1.6.0): the marker the panel renames, and the PC (here, a moment later) doing it.
-  const MOCK_CTL = { want: "running", have: "running", since: null };
+  // What the PC's Claude process tracker sends to Atlas every 2 minutes (GET /api/claude since 1.7.1): made up.
+  // Pause all: the switch on Atlas, and the PC (here, a moment later) doing it. MOCK_PC_ASLEEP: the PC's numbers are
+  // half an hour old and it never answers; MOCK_CTL.why = "restart": the PC set the switch back after a restart.
+  const MOCK_CTL = { want: "running", at: null, by: null, why: undefined, have: "running", seen: null, since: null, got: Date.now() - 60000 };
+  window.MOCK_CTL = MOCK_CTL;
   const claudeRows = () => {
     const d = claudeBase(), c = MOCK_CTL;
     for (const r of d.rows) {
       if (r.kind === "request") r.paused = c.have === "paused" && r.project !== "Claude itself";
       if (r.kind === "total") Object.assign(r, { control: c.want, paused: c.have === "paused" ? 6 : 0, pausedSince: c.since });
     }
-    return d;
+    return Object.assign(d, { v: 2, have: c.have, seen: c.seen });
+  };
+  const claudeNow = () => {
+    const c = MOCK_CTL, got = window.MOCK_PC_ASLEEP ? Date.now() - 1800000 : c.got;
+    return { control: { want: c.want, at: c.at, by: c.by, ...(c.why ? { why: c.why } : {}) }, numbers: window.MOCK_CLAUDE === null ? null : window.MOCK_CLAUDE || claudeRows(),
+      received: new Date(got).toISOString(), now: new Date().toISOString() };
   };
   const claudeBase = () => ({ v: 1, every: 120, rows: [
     { kind: "request", key: "q:job-1", project: "Harbor Library", title: "Massing model renders", desc: "Blender renders the views one at a time, on the CPU at low priority.", procs: 3, memPct: 35.2, cpu: 71.4, gpu: 0 },
@@ -162,22 +169,22 @@
       case "prefs.set": prefs[args.key] = args.value; return true;
       case "info": return { version: "1.0.0 (preview)", server: "https://atlas.example.ts.net", isDefault: false, calendar: window.MOCK_CAL_OK !== false };
       case "server": {
-        if (args.method === "POST") {                              // Pause all (1.6.0): the marker beside the PC's file
+        if (args.method === "POST") {                              // Pause all (1.7.1): the switch on Atlas
           const b = JSON.parse(args.body || "{}"), c = MOCK_CTL;
-          const to = args.path === "/api/rename" ? (b.name === "claude-paused" ? "paused" : b.name === "claude-run" ? "running" : "")
-            : args.path === "/api/mkdir" && b.name === "claude-paused" ? "paused" : args.path === "/api/delete" ? "running" : "";
-          if (!to) return { status: 400, body: JSON.stringify({ error: "not here" }) };
-          c.want = to;
-          setTimeout(() => { c.have = to; c.since = to === "paused" ? new Date().toISOString() : null; }, 1500);
-          return { status: 200, body: JSON.stringify(args.path === "/api/delete" ? { deleted: 1 } : { path: b.path || b.dir || "" }) };
+          if (args.path !== "/api/claude" || !["paused", "running"].includes(b.want)) return { status: 404, body: JSON.stringify({ error: "not found" }) };
+          if (b.want !== c.want) {
+            const at = new Date(Math.floor(Date.now() / 1000) * 1000).toISOString().replace(".000Z", "Z");
+            Object.assign(c, { want: b.want, at, by: "Android launcher", why: undefined });
+            if (!window.MOCK_PC_ASLEEP) setTimeout(() => {                 // the PC reads the switch and does it
+              if (c.at !== at) return;
+              c.have = b.want; c.seen = at; c.since = b.want === "paused" ? at : null; c.got = Date.now();
+            }, 1500);
+          }
+          return { status: 200, body: JSON.stringify({ control: { want: c.want, at: c.at, by: c.by }, now: new Date().toISOString() }) };
         }
+        if (args.path === "/api/claude") return { status: 200, body: JSON.stringify(claudeNow()) };
         if (args.path === "/map.json") return { status: 200, body: await (await fetch("demo-map.json")).text() };
         if (args.path === "/settings") return { status: 200, body: JSON.stringify({ tone: prefs.tone }) };
-        if (args.path.startsWith("/api/text?")) {                // Claude on the PC (1.5.0): the PC's numbers, made up
-          const p = new URLSearchParams(args.path.split("?")[1]).get("path") || "";
-          if (!/claude-processes\.json$/.test(p) || window.MOCK_CLAUDE === null) return { status: 404, body: JSON.stringify({ error: "not a file" }) };
-          return { status: 200, body: JSON.stringify({ text: JSON.stringify(window.MOCK_CLAUDE || claudeRows()), truncated: false }) };
-        }
         if (args.path.startsWith("/api/find")) {
           const q = new URLSearchParams(args.path.split("?")[1]).get("q").toLowerCase();
           return { status: 200, body: JSON.stringify({ results: files.filter(f => f.name.toLowerCase().includes(q)) }) };
@@ -220,6 +227,23 @@
       case "cal.show": { const c = CALS.find(x => x.id === args.id && !x.work); if (c) { c.visible = c.sync = true; } return !!c; }
       case "cal.sync": return 3;
       case "camera.open": window.MOCK_CAMERA = (window.MOCK_CAMERA || 0) + 1; return true;     // 1.7.0
+      case "voice.start": {                                   // 1.9.0: made-up words, a few at a time, the way Google sends them
+        const V = window.MOCK_VOICE || { words: ["weather", "weather in", "weather in Houston"], final: "weather in Houston" };
+        window.MOCK_VOICE_STARTS = (window.MOCK_VOICE_STARTS || 0) + 1; window.MOCK_VOICE_LAST = "";
+        const T = window.MOCK_VOICE_T = [];
+        const at = (ms, o) => T.push(setTimeout(() => { if (o.state === "partial") window.MOCK_VOICE_LAST = o.text; window.onLauncherEvent({ type: "voice", ...o }); }, ms));
+        if (V.deny) { at(30, { state: "ask" }); at(400, { state: "denied", settings: !!V.settings }); return true; }
+        let t = 60; at(t, { state: "ready" });
+        (V.levels || [.25, .7, .95, .5, .8, .35, .6]).forEach(l => { t += 60; at(t, { state: "level", level: l }); });
+        (V.words || []).forEach(w => { t += 260; at(t, { state: "partial", text: w }); });
+        if (V.hold) return true;                              // still listening, until the mic, Back or a touch
+        t += 240; at(t, { state: "end" });
+        t += 160; at(t, V.error ? { state: "error", code: V.error } : { state: "final", text: V.final || "" });
+        return true;
+      }
+      case "voice.stop": (window.MOCK_VOICE_T || []).forEach(clearTimeout); window.MOCK_VOICE_STOPS = (window.MOCK_VOICE_STOPS || 0) + 1;
+        setTimeout(() => window.onLauncherEvent({ type: "voice", state: "final", text: window.MOCK_VOICE_LAST || "" }), 120); return true;
+      case "voice.cancel": (window.MOCK_VOICE_T || []).forEach(clearTimeout); window.MOCK_VOICE_CANCELS = (window.MOCK_VOICE_CANCELS || 0) + 1; return true;
       default: return true;
     }
   }

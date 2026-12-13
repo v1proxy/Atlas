@@ -49,13 +49,15 @@ import kotlin.math.roundToInt
 /**
  * The Atlas launcher: Android's Home screen.
  *
- * Two WebViews share the screen, one shown at a time:
+ * Two WebViews share the screen, one shown at a time, and since 1.8.0 a third comes up over Home:
  *  - home:  the launcher's own page (frame, Apps and Files boxes, the dial, the Apps map), served from inside
  *           the app at https://appassets.androidplatform.net. It never touches the network: apps come from Android and
  *           Atlas data comes through [Server], both via the "Launcher" bridge.
  *  - files: Atlas itself, from your Atlas server over Tailscale, signed in as this launcher. Atlas sees the
  *           "AtlasLauncher" bridge and switches to launcher mode (a Home button, one tap opens, a long press adds to
  *           the dial).
+ *  - tracker: the live Claude tracker at https://coompany.net/rig/ (the Laptop and redrig), pulled up over Home by
+ *           the swipe up there and put away by a pull down, Back or the Home button ([Tracker]).
  */
 class MainActivity : Activity() {
     lateinit var prefs: Prefs
@@ -64,6 +66,7 @@ class MainActivity : Activity() {
     private lateinit var root: FrameLayout
     private lateinit var home: WebView
     private lateinit var files: WebView
+    private lateinit var tracker: Tracker                   // the Claude tracker over Home (1.8.0)
     private val pool = Executors.newFixedThreadPool(4)
     private var showingFiles = false
     private var filesReady = false
@@ -72,6 +75,9 @@ class MainActivity : Activity() {
     private var usageWas = false
     private var contactsWas = false
     private val contacts by lazy { Contacts(this) }
+    private val voice by lazy { Voice(this) { o -> voiceEvent(o) } }
+    private var voiceAsked = false              // the mic: had Android asked before, and would it explain why it asks
+    private var voiceWhy = false
     private var pendingCall: String? = null
     private val where by lazy { Where(this, prefs) }
     private var placeWas = false
@@ -94,6 +100,8 @@ class MainActivity : Activity() {
         private const val REQ_CALL = 43
         private const val REQ_PLACE = 44
         private const val REQ_CALENDAR = 45
+        private const val REQ_VOICE = 46
+        private const val REQ_VOICE_BOX = 47
     }
 
     // ---- start ---------------------------------------------------------------------------------------------
@@ -122,10 +130,14 @@ class MainActivity : Activity() {
         root.addView(files, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         root.addView(home, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         files.visibility = View.GONE
+        // The Claude tracker (1.8.0): the live app at coompany.net/rig/, over Home, brought up by the swipe up there.
+        tracker = Tracker(this, webView().apply { settings.userAgentString = settings.userAgentString + " AtlasLauncher/" + BuildConfig.VERSION_NAME })
+        root.addView(tracker, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         setContentView(root)
         applyScheme()
 
         home.addJavascriptInterface(HomeBridge(), "Launcher")
+        home.addJavascriptInterface(tracker.Bridge(), "LauncherRig")     // the swipe up moves the tracker with the finger
         home.webViewClient = HomeClient()
         home.loadUrl("https://$ASSETS/index.html")
 
@@ -155,7 +167,7 @@ class MainActivity : Activity() {
     private fun applyScheme() = runOnUiThread {
         val ivory = try { JSONObject(prefs.themeJson().ifEmpty { "{}" }).optBoolean("ivory") } catch (e: Exception) { false }
         val bg = if (ivory) IVORY else Color.BLACK
-        root.setBackgroundColor(bg); home.setBackgroundColor(bg); files.setBackgroundColor(bg)
+        root.setBackgroundColor(bg); home.setBackgroundColor(bg); files.setBackgroundColor(bg); tracker.tint(bg)
         val dark = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
         window.insetsController?.setSystemBarsAppearance(if (ivory) dark else 0, dark)    // dark icons on ivory, light on black
     }
@@ -203,6 +215,7 @@ class MainActivity : Activity() {
     }
 
     private fun goHome() {
+        tracker.hide(now = true)                                           // the Home button puts the tracker away too
         if (showingFiles) { files.visibility = View.GONE; home.visibility = View.VISIBLE; showingFiles = false }
         if (filesThemeDirty) pushFilesTheme()
         event("home")
@@ -235,6 +248,7 @@ class MainActivity : Activity() {
 
     @Deprecated("Back is handled here for every Android version this launcher supports")
     override fun onBackPressed() {
+        if (tracker.shown) { tracker.hide(); return }                     // the Claude tracker over Home goes first
         // Each page uses Back for what it has open (the dial, a sheet, a folder); when it has nothing left: Files goes Home.
         val wv = if (showingFiles) files else home
         val js = if (showingFiles) "window.atlasBack?atlasBack():false" else "window.launcherBack?launcherBack():false"
@@ -243,6 +257,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (tracker.shown) tracker.web.onResume()
         val now = apps.hasUsageAccess()
         if (now != usageWas) { usageWas = now; apps.forgetUsage(); event("apps") } else event("resume")
         if (contacts.allowed() != contactsWas) { contactsWas = !contactsWas; event("contacts") }   // allowed or taken back in Settings
@@ -256,6 +271,8 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        if (tracker.shown) tracker.web.onPause()
+        voice.cancel()                          // 1.9.0: no listening once Atlas is off the screen
         event("pause")                          // the page stops counting time for a file opened from the dial
     }
 
@@ -264,6 +281,10 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_HOME) event("resume")
+        if (requestCode == REQ_VOICE_BOX) {                                  // Google's voice box: its words, or none
+            val t = if (resultCode == RESULT_OK) Voice.picked(data) else ""
+            voiceEvent(JSONObject().put("state", if (t.isEmpty()) "cancel" else "final").put("text", t))
+        }
     }
 
     private fun isDefaultHome(): Boolean = getSystemService(RoleManager::class.java).isRoleHeld(RoleManager.ROLE_HOME)
@@ -350,6 +371,9 @@ class MainActivity : Activity() {
         "contacts.search" -> JSONObject().put("allowed", contacts.allowed()).put("contacts", contacts.search(a.optString("q")))
         "contacts.allow" -> { askContacts(); true }
         "contacts.open" -> { openContact(a); true }
+        "voice.start" -> { voiceStart(); true }
+        "voice.stop" -> { runOnUiThread { voice.stop() }; true }
+        "voice.cancel" -> { runOnUiThread { voice.cancel() }; true }
         "cal.list" -> calendar.list().also { if (calendar.allowed()) calendar.listen { event("calendar") } }
         "cal.events" -> calendar.events(a.getInt("from"), a.getInt("to"))
         "cal.event" -> calendar.event(a.getLong("id"))
@@ -525,6 +549,31 @@ class MainActivity : Activity() {
         catch (e: Exception) { Toast.makeText(this, "Couldn't call: " + (e.message ?: "unknown error"), Toast.LENGTH_SHORT).show() }
     }
 
+    // ---- voice in the home search (1.9.0): see Voice.kt --------------------------------------------------------------
+    /** The mic: listening at once when the microphone is allowed. Otherwise Android asks (until you say no twice; after
+     *  that only the app's settings can allow it, so they open). A phone with no speech service to listen with gets
+     *  Google's own voice box instead, which needs nothing allowed. */
+    private fun voiceStart() = runOnUiThread {
+        if (!voice.available()) { voiceBox(); return@runOnUiThread }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) { voice.start(); return@runOnUiThread }
+        voiceAsked = prefs.flag("askedVoice"); voiceWhy = shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)
+        prefs.setFlag("askedVoice", true)
+        voiceEvent(JSONObject().put("state", "ask"))
+        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_VOICE)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun voiceBox() {
+        try { voiceEvent(JSONObject().put("state", "box")); startActivityForResult(Voice.boxIntent(), REQ_VOICE_BOX) }
+        catch (e: ActivityNotFoundException) { voiceEvent(JSONObject().put("state", "error").put("code", -1)) }
+    }
+
+    /** What the mic hears, for the home page: window.onLauncherEvent({type: "voice", state, text, level, code}). */
+    private fun voiceEvent(o: JSONObject) {
+        o.put("type", "voice")
+        runOnUiThread { home.evaluateJavascript("window.onLauncherEvent&&onLauncherEvent($o)", null) }
+    }
+
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         val ok = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
@@ -533,6 +582,12 @@ class MainActivity : Activity() {
             REQ_CALL -> pendingCall?.let { n -> pendingCall = null; startCall(n, ok) }
             REQ_PLACE -> { placeWas = where.allowed(); if (ok) where.refresh(0L) { event("place") }; event("place") }
             REQ_CALENDAR -> { calendarWas = calendar.allowed(); if (calendarWas) calendar.listen { event("calendar") }; event("calendar") }
+            REQ_VOICE -> if (ok) voice.start() else {
+                // A no with no question shown: Android won't ask again, so only the app's settings can allow the microphone.
+                val blocked = voiceAsked && !voiceWhy && !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)
+                voiceEvent(JSONObject().put("state", "denied").put("settings", blocked))
+                if (blocked) startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+            }
         }
     }
 

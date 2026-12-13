@@ -75,7 +75,8 @@ const savePref = (key, value) => fire("prefs.set", { key, value });
 window.onLauncherEvent = ev => {
   if (!ev) return;
   if (ev.type === "home") { endSession(); skyPaint(true); return goHome(); }
-  if (ev.type === "pause") return endSession();                       // Atlas went to the background
+  if (ev.type === "pause") { voicePaused(); return endSession(); }   // Atlas went to the background (Android stops listening)
+  if (ev.type === "voice") return onVoice(ev);                        // 1.9.0: the mic in the home search
   if (ev.type === "apps") return loadApps().then(refreshScreen);
   if (ev.type === "pins") return loadPrefs().then(() => { if (dialOpen()) openDial(dialMode, true); });
   if (ev.type === "resume") { if (theme().mode === "sun") loadPlace(); if (CAL.open) loadCal(); return refresh(); }
@@ -86,6 +87,7 @@ window.onLauncherEvent = ev => {
 };
 // Back: true when this page used it (closing the dial, a sheet, a search, zooming out, leaving the Apps map).
 window.launcherBack = () => {
+  if (VO.st !== "off") { voiceOff(true); clearSearch(); return true; }  // listening: Back stops it and takes the words away
   if (CAL.open) { if (document.body.classList.contains("sheeton")) closeSheet(); else closeCal(); return true; }
   if (PR.open) { closeProcs(); return true; }
   if (dialOpen()) { closeDial(true); return true; }
@@ -468,7 +470,7 @@ function show(screen) {
   L.screen = screen; document.body.dataset.screen = screen;
   $("#home").hidden = screen !== "home"; $("#apps").hidden = screen !== "apps"; $("#settings").hidden = screen !== "settings";
   $("#title").textContent = screen === "apps" ? "Apps" : screen === "settings" ? "Settings" : "Atlas";
-  $("#q").placeholder = screen === "apps" ? "Find an app, or search Google" : "Find an app or file, or search Google";
+  voiceOff(true); $("#q").placeholder = qHint();
   closeSheet(); hideResults(); closeDial(); closeProcs(true); closeCal(true);
   if (screen === "apps") { setSeg("#views", "v", L.view); setSeg("#metric", "m", L.metric); renderApps(); crumbs(); }
   else if (screen === "settings") renderSettings();
@@ -1063,6 +1065,52 @@ $("#q").addEventListener("keydown", e => {
   else webSearch(L.q);
 });
 
+// ---- voice (1.9.0): the mic in the home search ------------------------------------------------------------------
+// Tap the mic and speak: the words fill the search while you say them, so apps, contacts, files and Google answer just
+// as they answer typing, and the last words stay when you stop. Nothing opens by itself. Android's speech service
+// (Google's) listens inside Atlas; the first time, Android asks to allow the microphone. It stops on its own when you
+// pause, and the mic again stops it at once, keeping what it heard. Back stops it and clears the search; a touch
+// anywhere else, the Home button or Atlas leaving the screen stops it and keeps the words.
+// VO.st: "off", "on" (listening), "ask" (Android's question about the microphone is up), "box" (Google's own voice box).
+const VO = { st: "off", heard: false };
+const VO_SAY = { 1: "No connection for voice right now", 2: "No connection for voice right now", 3: "The microphone is busy",
+  4: "Google's voice service didn't answer", 6: "Didn't hear anything", 7: "Didn't catch that", 8: "Voice is busy, try again",
+  9: "Voice needs the microphone", 10: "Voice is busy, try again", 11: "Google's voice service didn't answer",
+  12: "Voice doesn't speak this phone's language", 13: "Voice is still getting this phone's language", "-1": "No voice service on this phone" };
+function qHint() { return L.screen === "apps" ? "Find an app, or search Google" : "Find an app or file, or search Google"; }
+function voicePaint() {
+  const on = VO.st === "on", box = $("#qbox"), mic = $("#mic");
+  box.classList.toggle("on", on); if (!on) box.style.setProperty("--lv", "0");
+  mic.setAttribute("aria-pressed", String(on)); mic.setAttribute("aria-label", on ? "Stop listening" : "Search by voice");
+  $("#q").placeholder = on ? "Listening" : qHint();
+}
+function voiceOff(cancel) { if (VO.st === "off") return; VO.st = "off"; voicePaint(); if (cancel) fire("voice.cancel"); }
+function voicePaused() { if (VO.st === "on") voiceOff(false); }       // Android's question and Google's box pause Atlas too
+function voiceWords(t) { $("#q").value = t; onSearch(); }
+function onVoice(ev) {
+  const s = ev.state;
+  if (VO.st === "off") return;                                        // stopped here already: late news from Android
+  if (s === "ask" || s === "box") { VO.st = s; return voicePaint(); }
+  if (s === "level") { if (VO.st === "on") $("#qbox").style.setProperty("--lv", String(ev.level || 0)); return; }
+  if (s === "end") { $("#qbox").style.setProperty("--lv", "0"); return; }   // quiet now: the last words are on their way
+  if (s === "ready" || s === "speech" || s === "partial") {
+    if (VO.st !== "on") { VO.st = "on"; voicePaint(); }
+    if (s === "partial") { VO.heard = true; voiceWords(ev.text || ""); }
+    return;
+  }
+  const heard = VO.heard; voiceOff(false);                            // the end: the last words, none, a no or an error
+  if (s === "final") { if (ev.text) voiceWords(ev.text); else if (!heard) toast(VO_SAY[7]); }
+  else if (s === "denied") toast(ev.settings ? "Allow the microphone for Atlas in the settings that opened" : "Voice needs the microphone");
+  else if (s === "error" && ev.code !== 5 && !(heard && (ev.code === 6 || ev.code === 7))) toast(VO_SAY[ev.code] || "Voice stopped (" + ev.code + ")");
+}
+$("#mic").addEventListener("click", () => {
+  if (VO.st === "on") { haptic("tick"); fire("voice.stop"); return; } // stop now, keeping what was heard
+  if (VO.st !== "off") return;
+  $("#q").blur(); VO.st = "on"; VO.heard = false; voicePaint(); haptic("tick"); fire("voice.start");
+});
+// While it listens, a touch anywhere else stops it, and the touch goes on to do what it does (typing, a result, the dial).
+document.addEventListener("pointerdown", e => { if (VO.st === "on" && !e.target.closest("#mic")) voiceOff(true); }, true);
+
 // ---- the Apps map: Treemap, Tree and List, drawn the way Atlas draws folders ---------------------------------
 // Area grows with the square root of use, so the apps you live in are big and the rest stay big enough to tap.
 function val(a) {
@@ -1489,26 +1537,34 @@ function moveApp(a, state, cat) {
 })();
 
 // ---- Claude on the PC (1.5.0): swipe up on Home for what Claude is running on the PC, swipe down to put it away -------
-// The PC saves the Claude process tracker's numbers every 2 minutes as claude-processes.json in Atlas's state folder in
-// the cloud drive; the page reads that file through Atlas like any other file. Five tiles (processes, memory, CPU, GPU,
-// free memory), a ring of who uses what (CPU, GPU or memory), and the projects with their requests.
-const PROCS_FILE = "G:\\My Drive\\.atlas\\claude-processes.json";
-const PR = { open: false, data: null, err: "", metric: "cpu", timer: 0, seq: 0, hideT: 0, want: null, wantAt: 0, fast: 0, sure: 0, note: "" };
-// Pause all (1.6.0): the panel renames a marker folder beside the PC's file, claude-run or claude-paused, through Atlas. The
-// PC looks at it every few seconds: on claude-paused it freezes Claude's jobs (never the Claude app or its connectors), on
-// claude-run it wakes the same processes again, and saves its numbers at once, so the panel sees it within a minute.
-const PR_DIR = "G:\\My Drive\\.atlas", PR_RUN = PR_DIR + "\\claude-run", PR_HOLD = PR_DIR + "\\claude-paused";
+// The PC's Claude process tracker sends its numbers to Atlas every 2 minutes (since 1.7.1; before, a file in the cloud
+// drive), and the panel asks Atlas for them: five tiles (processes, memory, CPU, GPU, free memory), a ring of who uses what
+// (CPU, GPU or memory), and the projects with their requests.
+// In the app since 1.8.0 the swipe up brings the live Claude tracker instead (coompany.net/rig/: the Laptop and redrig, in
+// a view of its own over Home, Tracker.kt); this panel is what a browser shows, where there is no such view.
+const PR = { open: false, data: null, ctl: null, skew: 0, err: "", metric: "cpu", timer: 0, seq: 0, hideT: 0, want: null, wantAt: 0, fast: 0, sure: 0, note: "" };
+// Pause all (1.6.0): one switch, kept on Atlas since 1.7.1 (before, a marker folder in the cloud drive, which never reached
+// the PC while Google Drive was closed there). The PC reads it every few seconds: on pause it freezes Claude's jobs that
+// were running at the press (never the Claude app or its connectors), on resume it wakes the same processes, and it sends
+// its numbers at once, so the panel sees it within seconds. The switch stays where it was set while the PC is asleep or
+// off, and the PC does it when it's back. A pause from before the PC restarted has nothing left to freeze: the PC sets
+// the switch back to running and says why.
 const PR_TONES = ["var(--r3)", "var(--r2)", "var(--r4)", "var(--r1)", "var(--r5)", "var(--r0)"];
-const prNum = (v, d = 1) => v == null || v === "" || !isFinite(+v) ? "\u2013" : (+v).toLocaleString("en-US", { maximumFractionDigits: d });
-const prPct = v => v == null || v === "" || !isFinite(+v) ? "\u2013" : prNum(v) + "%";
+const prNum = (v, d = 1) => v == null || v === "" || !isFinite(+v) ? "–" : (+v).toLocaleString("en-US", { maximumFractionDigits: d });
+const prPct = v => v == null || v === "" || !isFinite(+v) ? "–" : prNum(v) + "%";
+const prNow = () => Date.now() + PR.skew;                               // Atlas's clock, which also stamps the PC's numbers
+function prWhen(ms) {
+  if (!isFinite(ms)) return "";
+  const d = new Date(ms), day = new Date(ms).setHours(0, 0, 0, 0) === new Date(prNow()).setHours(0, 0, 0, 0);
+  return day ? d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }) : d.toLocaleString("en-US", { weekday: "short", hour: "numeric", minute: "2-digit" });
+}
 function openProcs() {
   const p = $("#procs");
   clearTimeout(PR.hideT);
   if (p.hidden) { p.classList.remove("anim"); p.style.transform = "translateY(100%)"; p.hidden = false; void p.offsetHeight; }
   p.classList.add("anim"); p.style.transform = "translateY(0px)";
   if (!PR.open) { PR.open = true; haptic("tick"); $("#p-body").scrollTop = 0; }
-  loadProcs(); clearInterval(PR.timer); PR.timer = setInterval(loadProcs, 30000);
-  if (PR.want) procsSoon();
+  loadProcs().then(procsSoon); clearInterval(PR.timer); PR.timer = setInterval(loadProcs, 30000);
 }
 function closeProcs(now) {
   const p = $("#procs"); if (!p) return;
@@ -1521,38 +1577,41 @@ function closeProcs(now) {
 async function loadProcs() {
   const seq = ++PR.seq;
   try {
-    const r = await server("/api/text?path=" + encodeURIComponent(PROCS_FILE));
-    const d = JSON.parse(r && r.text || "{}"), rows = Array.isArray(d.rows) ? d.rows : [];
-    if (!rows.some(x => x && x.kind === "total")) throw new Error("empty");
+    const r = await server("/api/claude");
     if (seq !== PR.seq) return;
-    PR.data = { rows, every: +d.every || 120 }; PR.err = "";
-    const st = procsState(rows.find(x => x.kind === "total"));
-    if (PR.want && st === PR.want) { PR.want = null; PR.note = ""; clearInterval(PR.fast); PR.fast = 0; }
+    const n = r && r.numbers || {}, rows = Array.isArray(n.rows) ? n.rows : [], now = Date.parse(r && r.now);
+    if (isFinite(now)) PR.skew = now - Date.now();
+    PR.ctl = r && r.control && r.control.want ? r.control : { want: "running", at: null };
+    PR.data = rows.some(x => x && x.kind === "total") ? { rows, every: +n.every || 120, have: n.have || "", seen: n.seen || null, got: Date.parse(r.received) } : null;
+    PR.err = "";
   } catch (e) {
     if (seq !== PR.seq) return;
     const m = e && e.message || "";
     PR.err = m === "not signed in" ? "Not signed in to Atlas yet: tap Files to sign in."
       : m === "can't reach Atlas" || /^Failed|network/i.test(m) ? "Can't reach Atlas right now. Is Tailscale on?"
-      : "No numbers from the PC yet. It saves them every 2 minutes while it's on.";
+      : "Atlas can't give the PC's numbers yet (" + m + ").";
   }
   renderProcs();
 }
+// True while the PC's last numbers are recent: it is on and its tracker is running.
+function prFresh() {
+  const d = PR.data;
+  return !!d && isFinite(d.got) && prNow() - d.got < Math.max(6, 3 * d.every / 60) * 60000;
+}
 function renderProcs() {
   const rows = PR.data && PR.data.rows, t = rows && rows.find(x => x.kind === "total");
+  const st = drawPause(), line = procsLine(st, t);
   $("#p-empty").hidden = !!t; $("#p-main").hidden = !t;
-  if (!t) { $("#p-empty").textContent = PR.err || "Asking Atlas"; $("#p-meta").textContent = "Asking Atlas"; $("#p-pause").hidden = true; return; }
-  const at = Date.parse(t.at), mins = isFinite(at) ? Math.max(0, Math.round((Date.now() - at) / 60000)) : null;
-  const old = mins != null && mins > Math.max(6, 3 * PR.data.every / 60);
-  const when = mins == null ? "" : mins < 1 ? "Updated just now" : mins < 60 ? `Updated ${mins} min ago`
-    : "Updated " + new Date(at).toLocaleString("en-US", { weekday: "short", hour: "numeric", minute: "2-digit" });
-  $("#p-meta").innerHTML = `<b>${esc(t.host || "Your PC")}</b> · ${esc(when)}` + (old ? ` · <span class="warn">the PC may be asleep or off</span>` : "")
+  if (!t) {
+    $("#p-empty").textContent = [PR.err || (PR.ctl ? "No numbers from the PC yet. Its tracker sends them every 2 minutes while the PC is on." : "Asking Atlas"), line, PR.note].filter(Boolean).join(" ");
+    $("#p-meta").textContent = PR.ctl ? "Your PC" : "Asking Atlas";
+    return;
+  }
+  const mins = isFinite(PR.data.got) ? Math.max(0, Math.round((prNow() - PR.data.got) / 60000)) : null;
+  const when = mins == null ? "" : mins < 1 ? "Updated just now" : mins < 60 ? `Updated ${mins} min ago` : "Updated " + prWhen(PR.data.got);
+  $("#p-meta").innerHTML = `<b>${esc(t.host || "Your PC")}</b> · ${esc(when)}` + (mins != null && !prFresh() ? ` · <span class="warn">the PC may be asleep or off</span>` : "")
     + (PR.err ? ` · <span class="warn">${esc(PR.err)}</span>` : "");
-  const st = drawPause(t), sinceAt = Date.parse(t.pausedSince), np = +t.paused || 0;
-  const line = st === "paused" ? `Paused since ${isFinite(sinceAt) ? new Date(sinceAt).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }) : "now"}: `
-      + (np ? `${prNum(np, 0)} process${np === 1 ? " is" : "es are"} frozen. Resume all wakes them.` : "nothing of Claude's was running.")
-    : st === "pausing" ? "Pausing: the PC freezes Claude's jobs as soon as it sees it, usually within a minute."
-    : st === "resuming" ? "Resuming: the PC wakes the same processes, usually within a minute." : "";
-  $("#p-state").hidden = !(line || PR.note); $("#p-state").className = "pstate" + (st === "paused" ? " warn" : "");
+  $("#p-state").hidden = !(line || PR.note); $("#p-state").className = "pstate" + (st === "paused" || st === "pausing" ? " warn" : "");
   $("#p-state").textContent = [line, PR.note].filter(Boolean).join(" ");
   const n = +t.requests || 0;
   const tiles = [["Claude processes", prNum(t.procs, 0), `${prNum(n, 0)} request${n === 1 ? "" : "s"} and the Claude app`],
@@ -1573,53 +1632,68 @@ function renderProcs() {
   const idle = rows.filter(r => r.kind === "project" && +r.requests === 0).map(r => r.project);
   $("#p-idle").hidden = !idle.length; $("#p-idle").textContent = idle.length ? `Nothing running in ${idle.join(", ")}.` : "";
 }
-// What the PC says: running, pausing (the marker says pause, nothing frozen yet), paused, or resuming.
-function procsState(t) {
-  if (!t) return "";
-  if ((t.control || "running") === "paused") return t.pausedSince ? "paused" : "pausing";
-  return +t.paused > 0 || t.pausedSince ? "resuming" : "running";
+// The switch and what the PC has done with it: running, pausing (the switch says pause, the PC hasn't frozen anything
+// for this press yet), paused, or resuming (the switch says resume, the PC still has processes frozen).
+function procsState() {
+  const c = PR.ctl, d = PR.data;
+  if (!c) return "";
+  if (c.want === "paused") return d && d.have === "paused" && d.seen === c.at ? "paused" : "pausing";
+  return d && d.have === "paused" ? "resuming" : "running";
 }
-// One button: Pause all (tap, then Sure?), and while paused, Resume all. In between it says what it is waiting for.
-function drawPause(t) {
-  const b = $("#p-pause"); if (!b) return;
-  const pc = procsState(t);
-  let st = pc;
-  if (PR.want === "paused" && (pc === "running" || pc === "resuming")) st = "pausing";
-  if (PR.want === "running" && (pc === "paused" || pc === "pausing")) st = "resuming";
-  b.hidden = !t; b.dataset.st = st;
-  b.disabled = st === "pausing" || st === "resuming";
-  b.classList.toggle("on", st === "paused");
-  b.textContent = st === "paused" ? "Resume all" : st === "pausing" ? "Pausing\u2026" : st === "resuming" ? "Resuming\u2026" : PR.sure ? "Sure?" : "Pause all";
+// True while a change is on its way and the PC should do it any moment: pressed in the last 2 minutes, with the PC on.
+function prSoon(st) {
+  if (PR.want) return true;
+  return (st === "pausing" || st === "resuming") && prFresh() && prNow() - Date.parse(PR.ctl.at) < 120000;
+}
+// One button: Pause all (tap, then Sure?), and while paused, Resume all. While the PC is doing it, it says so. If the PC is
+// asleep or off, the switch can still be taken back: Resume all undoes a pause the PC hasn't done yet, and the other way.
+function drawPause() {
+  const b = $("#p-pause"); if (!b) return "";
+  let st = procsState();
+  if (PR.want === "paused" && (st === "running" || st === "resuming")) st = "pausing";   // on its way to Atlas
+  if (PR.want === "running" && (st === "paused" || st === "pausing")) st = "resuming";
+  const soon = prSoon(st), act = !st || soon ? "" : st === "paused" || st === "pausing" ? "running" : "paused";
+  b.hidden = !PR.ctl; b.dataset.st = st; b.dataset.act = act;
+  b.disabled = !act;
+  b.classList.toggle("on", act === "running");
+  b.textContent = soon ? (st === "pausing" ? "Pausing…" : "Resuming…") : act === "running" ? "Resume all" : PR.sure ? "Sure?" : "Pause all";
   return st;
+}
+function procsLine(st, t) {
+  const c = PR.ctl; if (!c) return "";
+  const at = prWhen(Date.parse(c.at)), np = t ? +t.paused || 0 : 0, soon = prSoon(st);
+  if (st === "paused") return `Paused at ${at || "now"}: ` + (np ? `${prNum(np, 0)} process${np === 1 ? " is" : "es are"} frozen. Resume all wakes them.` : "nothing of Claude's was running.");
+  if (st === "pausing") return soon ? "Pausing: the PC freezes Claude's jobs within seconds."
+    : `Pause all was pressed${at ? " at " + at : ""}, and the PC hasn't done it yet: it may be asleep or off. When it's back it freezes what was running at the press. Resume all takes the pause back.`;
+  if (st === "resuming") return soon ? "Resuming: the PC wakes the same processes within seconds."
+    : `Resume all was pressed${at ? " at " + at : ""}. The PC wakes the frozen processes as soon as it's back: it may be asleep or off.`;
+  if (c.why === "restart" && prNow() - Date.parse(c.at) < 86400000) return `The PC restarted while paused, so nothing is frozen any more (${at}).`;
+  return "";
 }
 async function procsControl(want) {
   PR.want = want; PR.wantAt = Date.now(); PR.note = ""; haptic("tick"); renderProcs();
-  try { await serverPost("/api/rename", want === "paused" ? { path: PR_RUN, name: "claude-paused" } : { path: PR_HOLD, name: "claude-run" }); }
-  catch (e) {
-    try {                                                               // the marker isn't where it should be: set it anyway
-      if (e.message === "not signed in") throw e;
-      if (want === "paused") await serverPost("/api/mkdir", { dir: PR_DIR, name: "claude-paused" });
-      else await serverPost("/api/delete", { items: [PR_HOLD] });
-    } catch (e2) {
-      PR.want = null; PR.note = e2.message === "not signed in" ? "Not signed in to Atlas yet" : `Couldn't reach Atlas to ${want === "paused" ? "pause" : "resume"}`;
-      renderProcs(); return;
-    }
+  try {
+    const r = await serverPost("/api/claude", { want });
+    if (r && r.control && r.control.want) PR.ctl = r.control;
+    if (r && isFinite(Date.parse(r.now))) PR.skew = Date.parse(r.now) - Date.now();
+  } catch (e) {
+    PR.note = e.message === "not signed in" ? "Not signed in to Atlas yet: tap Files to sign in." : `Couldn't reach Atlas to ${want === "paused" ? "pause" : "resume"}. Try again in a moment.`;
   }
-  procsSoon();
+  PR.want = null; renderProcs(); procsSoon();
 }
-// While a change is on its way, look every 5 s, for up to 3 minutes.
+// While the PC is doing a change, look every 3 s, for up to 2 minutes from the press.
 function procsSoon() {
-  clearInterval(PR.fast);
+  clearInterval(PR.fast); PR.fast = 0;
+  if (!PR.open || !prSoon(procsState())) return;
   PR.fast = setInterval(() => {
-    if (PR.want && Date.now() - PR.wantAt < 180000) return loadProcs();
-    clearInterval(PR.fast); PR.fast = 0;
-    if (PR.want) { PR.want = null; PR.note = "The PC hasn't answered yet: is it on?"; renderProcs(); }
-  }, 5000);
+    if (PR.open && prSoon(procsState())) return loadProcs();
+    clearInterval(PR.fast); PR.fast = 0; renderProcs();
+  }, 3000);
 }
 $("#p-pause").onclick = () => {
-  const st = $("#p-pause").dataset.st;
-  if (st === "paused") return procsControl("running");
-  if (st !== "running") return;
+  const act = $("#p-pause").dataset.act;
+  if (act === "running") return procsControl("running");
+  if (act !== "paused") return;
   if (!PR.sure) { haptic("tick"); PR.sure = setTimeout(() => { PR.sure = 0; renderProcs(); }, 3000); return renderProcs(); }
   clearTimeout(PR.sure); PR.sure = 0; procsControl("paused");
 };
@@ -1661,6 +1735,9 @@ $$("#p-metric button").forEach(b => b.onclick = () => { PR.metric = b.dataset.k;
 $("#p-grab").onclick = () => closeProcs();
 // The swipes: up on Home pulls the panel up with the finger, down on the panel (scrolled to the top) pulls it away.
 // Let go past about a fifth of the screen, or with a flick, and it goes the rest of the way; otherwise it springs back.
+// In the app (1.8.0) the swipe up moves the tracker's own view instead, through window.LauncherRig: this page still
+// decides when Home is free for it, and says where the view's top is and, at the end, whether it goes up. The view
+// takes the pull down, Back and the Home button itself.
 (function swipeProcs() {
   const panel = $("#procs"), body = $("#p-body");
   let g = null;
@@ -1671,7 +1748,7 @@ $("#p-grab").onclick = () => closeProcs();
     if (!el) return;
     if (!PR.open) {
       if (L.screen !== "home" || L.q || dialOpen() || document.body.classList.contains("sheeton") || !el.closest("#home") || el.closest("#hub")) return;
-      g = { up: true, x: t.clientX, y: t.clientY, at: Date.now(), on: false };
+      g = { up: true, x: t.clientX, y: t.clientY, at: Date.now(), on: false, rig: window.LauncherRig || null };
     } else if (el.closest("#procs") && body.scrollTop <= 0) g = { up: false, x: t.clientX, y: t.clientY, at: Date.now(), on: false };
   }, { passive: true });
   document.addEventListener("touchmove", e => {
@@ -1681,17 +1758,23 @@ $("#p-grab").onclick = () => closeProcs();
       if (Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy)) { g = null; return; }   // sideways: Back, or a map
       if (Math.abs(dy) < 10) return;
       if (g.up ? dy > 0 : dy < 0 || body.scrollTop > 0) { g = null; return; }      // the other way: the page's own
-      g.on = true; g.h = innerHeight; panel.classList.remove("anim"); clearTimeout(PR.hideT);
-      if (g.up) { panel.style.transform = `translateY(${g.h}px)`; panel.hidden = false; if (!PR.data) loadProcs(); }
+      g.on = true; g.h = innerHeight;
+      if (g.rig) g.rig.begin();                                                   // the tracker, just below the screen
+      else {
+        panel.classList.remove("anim"); clearTimeout(PR.hideT);
+        if (g.up) { panel.style.transform = `translateY(${g.h}px)`; panel.hidden = false; if (!PR.data) loadProcs(); }
+      }
     }
     e.preventDefault();
-    panel.style.transform = `translateY(${Math.max(0, g.up ? g.h + dy : dy)}px)`;
+    if (g.rig) g.rig.drag(Math.min(1, Math.max(0, (g.h + dy) / g.h)));          // its top, as a share of the screen
+    else panel.style.transform = `translateY(${Math.max(0, g.up ? g.h + dy : dy)}px)`;
   }, { passive: false });
   const end = (e, cancel) => {
     const s = g; g = null;
     if (!s || !s.on) return;
     const c = e.changedTouches && e.changedTouches[0], dy = c ? c.clientY - s.y : 0, v = dy / Math.max(1, Date.now() - s.at);
     const go = !cancel && (s.up ? (-dy > s.h * .2 || v < -.45) : (dy > s.h * .2 || v > .45));
+    if (s.rig) { s.rig.end(go); if (go) haptic("tick"); return; }
     if (s.up === go) openProcs(); else closeProcs();
   };
   document.addEventListener("touchend", e => end(e, false), { passive: true });

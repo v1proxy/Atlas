@@ -182,6 +182,60 @@ with sync_playwright() as p:
     c_google.append(pg.locator("#web [data-g]").count())
     pg.fill("#q", ""); pg.click("#q"); pg.keyboard.type("chrome", delay=20); pg.wait_for_timeout(400)
     c_none = pg.locator("#results h3").all_inner_texts()
+    # Voice (1.9.0): the mic sits in the empty home search; tap it and speak, and the words fill the search as they come.
+    pg.click("#title"); pg.wait_for_timeout(300)
+    mic_vis = lambda: pg.evaluate("getComputedStyle(document.querySelector('#mic')).display !== 'none'")
+    v_on = "document.querySelector('#qbox').classList.contains('on')"
+    v_idle = [mic_vis(), pg.evaluate("document.querySelector('#q').placeholder")]
+    pg.click("#q"); pg.keyboard.type("chr", delay=20); pg.wait_for_timeout(200)
+    v_idle.append(mic_vis())                                            # typed text: the clear button takes its place
+    pg.fill("#q", ""); pg.evaluate("document.querySelector('#q').blur()"); pg.wait_for_timeout(200)
+    v_idle.append(mic_vis())
+    pg.screenshot(path=os.path.join(SHOTS, "voice-1-mic.png"))
+    pg.evaluate("window.MOCK_VOICE = {words: ['weather', 'weather in'], hold: true}")
+    pg.click("#mic"); pg.wait_for_timeout(130)
+    v_start = pg.evaluate(f"[{v_on}, document.querySelector('#q').placeholder, document.activeElement === document.querySelector('#q'), window.MOCK_VOICE_STARTS]")
+    pg.wait_for_timeout(250)
+    v_level = pg.evaluate("+document.querySelector('#qbox').style.getPropertyValue('--lv') || 0")
+    pg.screenshot(path=os.path.join(SHOTS, "voice-2-listening.png"))
+    pg.wait_for_timeout(700)
+    v_words = pg.evaluate(f"""[document.querySelector('#q').value, !document.querySelector('#results').hidden, [...document.querySelectorAll('#results h3')].map(h => h.textContent),
+        getComputedStyle(document.querySelector('#mic')).display !== 'none', {v_on}]""")
+    pg.screenshot(path=os.path.join(SHOTS, "voice-3-words.png"))
+    pg.click("#mic"); pg.wait_for_timeout(400)                          # the mic again: it stops, keeping the words
+    v_stop = pg.evaluate(f"[window.MOCK_VOICE_STOPS, {v_on}, document.querySelector('#q').value, document.querySelector('#q').placeholder, !document.querySelector('#results').hidden]")
+    # all the way through: Google's last words replace its guesses, and nothing opens by itself
+    pg.fill("#q", ""); pg.evaluate("document.querySelector('#q').blur(); window.MOCK_VOICE = null"); pg.wait_for_timeout(150)
+    n0 = pg.evaluate("window.MOCK_LOG.filter(x => x[0] === 'launch').length")
+    pg.click("#mic"); pg.wait_for_timeout(1900)
+    v_full = pg.evaluate(f"""[document.querySelector('#q').value, {v_on}, [...document.querySelectorAll('#web [data-g]')].map(b => b.textContent)[0],
+        window.MOCK_LOG.filter(x => x[0] === 'launch').length - {n0}]""")
+    pg.screenshot(path=os.path.join(SHOTS, "voice-4-done.png"))
+    # nothing heard: a word at the bottom, and the search as it was
+    pg.fill("#q", ""); pg.evaluate("document.querySelector('#q').blur(); window.MOCK_VOICE = {words: [], error: 7}"); pg.wait_for_timeout(150)
+    pg.click("#mic"); pg.wait_for_timeout(900)
+    v_err = pg.evaluate(f"[document.querySelector('#toast').hidden ? '' : document.querySelector('#toast').textContent, {v_on}, document.querySelector('#q').value]")
+    # Back while listening: it stops and clears the search
+    pg.evaluate("window.MOCK_VOICE = {words: ['ada'], hold: true}"); pg.click("#mic"); pg.wait_for_timeout(900)
+    k0 = pg.evaluate("window.MOCK_VOICE_CANCELS || 0")
+    v_back = pg.evaluate(f"[document.querySelector('#q').value, launcherBack(), {v_on}, document.querySelector('#q').value, document.querySelector('#results').hidden]") + [pg.evaluate("window.MOCK_VOICE_CANCELS || 0") - k0]
+    # a touch on the search while listening: it stops there, the words stay, and the keyboard is yours
+    pg.evaluate("window.MOCK_VOICE = {words: ['lunar'], hold: true}"); pg.click("#mic"); pg.wait_for_timeout(900)
+    pg.click("#q"); pg.wait_for_timeout(150)
+    v_touch = pg.evaluate(f"[{v_on}, document.querySelector('#q').value, document.activeElement === document.querySelector('#q')]")
+    # Atlas off the screen: Android stops listening, and so does the mic
+    pg.fill("#q", ""); pg.evaluate("document.querySelector('#q').blur(); window.MOCK_VOICE = {words: ['wea'], hold: true}"); pg.click("#mic"); pg.wait_for_timeout(400)
+    pg.evaluate("onLauncherEvent({type: 'pause'})"); pg.wait_for_timeout(100)
+    v_pause = pg.evaluate(f"[{v_on}, document.querySelector('#q').placeholder]")
+    # the microphone not allowed: Android asks, and a no says so
+    pg.fill("#q", ""); pg.evaluate("document.querySelector('#q').blur(); window.MOCK_VOICE = {deny: true}"); pg.wait_for_timeout(2300)
+    pg.click("#mic"); pg.wait_for_timeout(150)
+    v_deny = [pg.evaluate(v_on)]
+    pg.wait_for_timeout(500)
+    v_deny += pg.evaluate(f"[document.querySelector('#toast').textContent, {v_on}]")
+    # only on Home: the Apps map's search has no mic
+    pg.click("#box-apps"); pg.wait_for_timeout(300); v_apps = mic_vis(); pg.click("#title"); pg.wait_for_timeout(300)
+    pg.evaluate("window.MOCK_VOICE = null")
     # Claude on the PC (1.5.0): swipe up on Home brings the panel up with the finger; a short pull springs back; swipe
     # down, or Back, puts it away. The tiles, the ring (CPU, GPU or memory) and the projects come from the PC's file.
     pg.click("#title"); pg.wait_for_timeout(300)
@@ -196,24 +250,51 @@ with sync_playwright() as p:
     pg.click('#p-metric button[data-k="memPct"]'); pg.wait_for_timeout(200)
     p_mem = pg.evaluate("[...document.querySelectorAll('#p-legend li')].map(li => li.textContent)")
     pg.screenshot(path=os.path.join(SHOTS, "8c-claude-memory.png"))
-    # Pause all (1.6.0): tap, then Sure?; the PC (here the stand-in, a moment later) freezes Claude's jobs; Resume all wakes them
+    # Pause all (1.6.0; a switch on Atlas since 1.7.1): tap, then Sure?; the PC (here the stand-in, a moment later) freezes
+    # Claude's jobs; Resume all wakes them
     p_pause = [pg.inner_text("#p-pause")]
     pg.click("#p-pause"); pg.wait_for_timeout(200); p_pause.append(pg.inner_text("#p-pause"))
     pg.click("#p-pause"); pg.wait_for_timeout(300); p_pause.append(pg.inner_text("#p-pause"))
-    pg.wait_for_timeout(7000)
-    p_pause.append(pg.evaluate("[document.querySelector('#p-pause').textContent, document.querySelector('#p-state').textContent.includes('Paused since'), document.querySelectorAll('#p-list .ptag').length]"))
+    pg.wait_for_timeout(5000)
+    p_pause.append(pg.evaluate("[document.querySelector('#p-pause').textContent, document.querySelector('#p-state').textContent.includes('Paused at'), document.querySelectorAll('#p-list .ptag').length]"))
     pg.screenshot(path=os.path.join(SHOTS, "8d-claude-paused.png"))
     pg.click("#p-pause"); pg.wait_for_timeout(300); p_pause.append(pg.inner_text("#p-pause"))
-    pg.wait_for_timeout(7000)
+    pg.wait_for_timeout(5000)
     p_pause.append(pg.evaluate("[document.querySelector('#p-pause').textContent, document.querySelectorAll('#p-list .ptag').length]"))
+    # The PC asleep (1.7.1): the switch is set on Atlas all the same, the button can take it back, and the PC does it when
+    # it's back. After a restart the PC sets the switch back to running and the panel says why.
+    pg.evaluate("window.MOCK_PC_ASLEEP = true; loadProcs()"); pg.wait_for_timeout(400)
+    p_asleep = [pg.evaluate("document.querySelector('#p-meta').textContent.includes('asleep or off')")]
+    pg.click("#p-pause"); pg.wait_for_timeout(200); pg.click("#p-pause"); pg.wait_for_timeout(600)
+    p_asleep.append(pg.evaluate("[document.querySelector('#p-pause').textContent, MOCK_CTL.want, document.querySelector('#p-state').textContent.includes('asleep or off')]"))
+    pg.screenshot(path=os.path.join(SHOTS, "8e-claude-pc-asleep.png"))
+    pg.click("#p-pause"); pg.wait_for_timeout(600)
+    p_asleep.append(pg.evaluate("[document.querySelector('#p-pause').textContent, MOCK_CTL.want]"))
+    pg.evaluate("window.MOCK_PC_ASLEEP = false; Object.assign(MOCK_CTL, { why: 'restart', at: new Date().toISOString(), got: Date.now() }); loadProcs()"); pg.wait_for_timeout(400)
+    p_asleep.append(pg.evaluate("[document.querySelector('#p-pause').textContent, document.querySelector('#p-state').textContent]"))
     swipe(pg, 220, 760, sel="#procs"); pg.wait_for_timeout(600)
     p_down = pg.evaluate("[PR.open, document.querySelector('#procs').hidden, L.screen]")
     swipe(pg, 760, 260); pg.wait_for_timeout(600)
     p_back = [pg.evaluate("window.launcherBack()")]; pg.wait_for_timeout(600)
     p_back += pg.evaluate("[PR.open, document.querySelector('#procs').hidden]")
     pg.evaluate("window.MOCK_CLAUDE = null"); swipe(pg, 760, 260); pg.wait_for_timeout(700)
-    p_none = pg.evaluate("[document.querySelector('#p-meta').textContent.includes('No numbers'), document.querySelector('#p-main').hidden]")
+    p_none = pg.evaluate("[document.querySelector('#p-empty').textContent.includes('No numbers'), document.querySelector('#p-main').hidden, document.querySelector('#p-pause').hidden]")
     pg.evaluate("window.MOCK_CLAUDE = undefined; window.launcherBack()"); pg.wait_for_timeout(500)
+    # In the app (1.8.0) the swipe up brings the live tracker in a view of its own over Home (Tracker.kt): the page moves
+    # it with the finger through window.LauncherRig and says at the end whether it goes up or drops back. Here a
+    # stand-in records the calls; the panel above stays put away. With a search typed, Home isn't free for the swipe.
+    pg.evaluate("window.LauncherRig = { calls: [], begin() { this.calls.push(['begin']); }, drag(f) { this.calls.push(['drag', f]); }, end(go) { this.calls.push(['end', go]); } }")
+    swipe(pg, 700, 650); pg.wait_for_timeout(400)
+    r_short = pg.evaluate("[LauncherRig.calls[0] && LauncherRig.calls[0][0], LauncherRig.calls.some(c => c[0] === 'drag'), JSON.stringify(LauncherRig.calls[LauncherRig.calls.length - 1]), PR.open, document.querySelector('#procs').hidden]")
+    pg.evaluate("LauncherRig.calls = []"); n_h = pg.evaluate("window.MOCK_LOG.length")
+    swipe(pg, 760, 260); pg.wait_for_timeout(400)
+    r_open = pg.evaluate("""(() => { const c = LauncherRig.calls, d = c.filter(x => x[0] === 'drag').map(x => x[1]);
+        return [c[0][0], d.length, d.every((f, i) => f >= 0 && f <= 1 && (i === 0 || f <= d[i - 1] + 1e-9)), Math.round(d[d.length - 1] * 100) / 100,
+                JSON.stringify(c[c.length - 1]), window.MOCK_LOG.slice(%d).filter(x => x[0] === 'haptic').length, PR.open, document.querySelector('#procs').hidden, L.screen]; })()""" % n_h)
+    pg.evaluate("LauncherRig.calls = []"); pg.click("#q"); pg.keyboard.type("chr", delay=20); pg.wait_for_timeout(300)
+    swipe(pg, 760, 260); pg.wait_for_timeout(300)
+    r_busy = pg.evaluate("[LauncherRig.calls.length, L.q]")
+    pg.evaluate("clearSearch(); document.querySelector('#q').blur(); delete window.LauncherRig"); pg.wait_for_timeout(300)
     # The calendar (1.6.0): swipe right on Home brings every calendar on the phone in from the left with the finger; a
     # short pull springs back; swipe left, Back or the name on the left puts it away. Agenda, Day, 3 days and Month; an
     # event's details with Join and the answer; Calendars to show, hide or color one; + for a new event. The stand-in's
@@ -409,8 +490,10 @@ print("sun: Atlas in Files gets", s_files, "| Settings says:", repr(s_note))
 print("sun: the day in Lisbon, 2026-11-20 [time, phase, sun's height, top color, bottom color, name color]:\n" + "\n".join("  " + str(r) for r in s_rows))
 print("sun: strongest tile color at midday", s_tiles_day, "| at night", s_tiles_night, "| back to One color [sun, Files theme, small Home]:", s_back)
 print("claude: short pull [open, hidden, screen]:", p_short, "| swiped up [open, screen, tiles, ring slices, projects, requests, meta, idle]:", p_open)
-print("claude: memory ring legend:", p_mem, "| swiped down [open, hidden, screen]:", p_down, "| Back [used, open, hidden]:", p_back, "| the file gone, last numbers kept [warned, list hidden]:", p_none)
+print("claude: memory ring legend:", p_mem, "| swiped down [open, hidden, screen]:", p_down, "| Back [used, open, hidden]:", p_back, "| no numbers yet [said, list hidden, button hidden]:", p_none)
 print("claude in Sun mode: midday tile", s_claude[0], "| night [skynight, tile edge]:", s_claude[1])
+print("tracker (1.8.0, in the app): short pull [first call, dragged, last call, old panel open, old panel hidden]:", r_short)
+print("tracker: swiped up [first call, drags, shares in 0..1 and falling, last share, last call, haptics, old panel open, old panel hidden, screen]:", r_open, "| with a search typed [calls, search]:", r_busy)
 print("calendar: short pull [open, hidden, screen]:", k_short, "| swiped right [open, screen, view, on today, week days, today's title, today's events, a Join, meta]:", k_open)
 print("calendar: week strip swiped left [days moved, Today brings it back and it stays open]:", k_week)
 print("calendar: Stand-up [title, calendar, when, Join, answers, this/every, people, links in notes]:", k_event)
@@ -423,4 +506,10 @@ print("calendar in Sun mode: picked day midday", s_cal[0], "| night [skynight, e
 print("home assistant: short pull [a tile, screen, launches]:", h_short, "| swiped left [a tile, screen, launched]:", h_open, "| flicked, launched:", h_flick)
 print("home assistant: not on the phone [toast, shown, launches]:", h_none, "| then the calendar [opens, left swipe on it: open, launches]:", h_cal)
 print("claude pause: [button, after a tap, after Sure, (paused: button, the line says paused, paused tags), after Resume, (resumed: button, tags)]:", p_pause)
+print("claude pause, PC asleep: [meta warns, (after Sure: button, switch, line says asleep), (after Resume all: button, switch), (after a restart: button, line)]:", p_asleep)
+print("voice: mic [shown empty, hint, shown with text, shown again]:", v_idle, "| tapped [on, hint, keyboard up, starts]:", v_start, "| ring level:", v_level)
+print("voice: words [search, results shown, sections, mic, still on]:", v_words, "| mic again [stops, on, search, hint, results]:", v_stop)
+print("voice: all the way [search, on, first Google row, launched]:", v_full, "| nothing heard [toast, on, search]:", v_err)
+print("voice: Back [words before, used, on, search, results hidden, cancels]:", v_back, "| touch on the search [on, words, keyboard]:", v_touch, "| Atlas paused [on, hint]:", v_pause)
+print("voice: microphone refused [on while Android asks, toast, on]:", v_deny, "| on the Apps map, mic shown:", v_apps)
 print("errors:", errors or "none")

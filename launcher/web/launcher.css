@@ -57,6 +57,25 @@ h1 { font: 300 22px/1 var(--f-body); margin: 0; letter-spacing: 0; white-space: 
 body[data-screen="home"] .tools input[type=search] { flex: 1 1 0; order: 0; min-width: 0; }
 input[type=search] { font: 15px var(--f-body); color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 4px; padding: 8px 10px; width: 100%; outline: none; }
 input[type=search]:focus { border-color: var(--dim); }
+/* Voice (1.9.0): the mic at the end of the home search while it is empty (typed text gets the clear button there, as
+   before). Listening, the mic turns solid, a ring around it follows your voice and the words fill the search. */
+.qbox { position: relative; flex: 1 1 100%; order: -1; min-width: 0; }
+body[data-screen="home"] .qbox { flex: 1 1 0; order: 0; }
+.mic { position: absolute; top: 0; right: 0; bottom: 0; width: 42px; display: none; place-items: center; padding: 0; border: 0; background: none; color: var(--ink); cursor: pointer; }
+body[data-screen="home"] #q:placeholder-shown + .mic, .qbox.on .mic { display: grid; }
+body[data-screen="home"] #q:placeholder-shown, .qbox.on #q { padding-right: 42px; }
+.mic svg { position: relative; z-index: 1; width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1; stroke-linecap: round; }
+.mic svg * { vector-effect: non-scaling-stroke; }
+.mic::before, .mic::after { content: ""; position: absolute; left: 50%; top: 50%; width: 26px; height: 26px; margin: -13px 0 0 -13px; border-radius: 50%; opacity: 0; pointer-events: none; }
+.mic::before { background: var(--ink); transform: scale(.6); transition: opacity .15s ease, transform .15s ease; }
+.mic::after { border: 1px solid var(--ink); transform: scale(calc(1 + var(--lv, 0) * .2)); transition: transform .09s linear, opacity .15s ease; }
+.mic:active::before { opacity: .14; transform: scale(1); }
+.qbox.on #q { border-color: var(--ink); }
+.qbox.on #q::-webkit-search-cancel-button { display: none; }
+.qbox.on .mic { color: var(--bg); }
+.qbox.on .mic::before { opacity: 1; transform: scale(1); }
+.qbox.on .mic::after { opacity: 1; }
+@media (prefers-reduced-motion: reduce) { .mic::before, .mic::after { transition: none; } }
 .btn { font: 400 13px var(--f-body); color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 4px; padding: 6px 12px; cursor: pointer; white-space: nowrap; }
 .btn.primary { background: var(--ink); color: var(--surface); border-color: var(--ink); font-weight: 500; }
 .btn:disabled { opacity: .45; }
