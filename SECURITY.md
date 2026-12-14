@@ -18,6 +18,7 @@ Atlas is a small web server on your PC that can read and change your files. This
 | Guessing codes | 10 failed sign-ins a minute, then a pause; pairing codes are random (128 bits), stored hashed, single use, valid 30 days by default (`pair_code_days`) | single-use pairing |
 | The PC key used from elsewhere | The Start menu key is accepted only from the PC itself, never through Tailscale | key through Tailscale headers |
 | A phone taking over | Only the PC can make pairing codes and sign devices out | phone pairing refused |
+| The Claude process tracker's sign-in, if taken from the PC | The tracker pairs as a device of its own (kind `tracker`, named *Claude tracker on* its PC) that can only read and set Claude's pause switch and send its numbers (`/api/claude`); every other page and API answers 403 | `claude_switch.py`: tracker refused on pages, files and settings |
 
 ## Remote access
 
