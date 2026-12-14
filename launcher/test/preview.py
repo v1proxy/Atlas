@@ -194,7 +194,11 @@ with sync_playwright() as p:
     pg.screenshot(path=os.path.join(SHOTS, "voice-1-mic.png"))
     pg.evaluate("window.MOCK_VOICE = {words: ['weather', 'weather in'], hold: true}")
     pg.click("#mic"); pg.wait_for_timeout(130)
-    v_start = pg.evaluate(f"[{v_on}, document.querySelector('#q').placeholder, document.activeElement === document.querySelector('#q'), window.MOCK_VOICE_STARTS]")
+    v_start = pg.evaluate(f"""[{v_on}, document.querySelector('#q').placeholder, document.activeElement === document.querySelector('#q'), window.MOCK_VOICE_STARTS,
+        getComputedStyle(document.querySelector('#mic'), '::before').opacity, getComputedStyle(document.querySelector('#mic'), '::after').opacity,
+        getComputedStyle(document.querySelector('#mic'), '::after').boxSizing,
+        getComputedStyle(document.querySelector('#mic'), '::after').borderTopWidth + ' ' + getComputedStyle(document.querySelector('#mic'), '::after').borderTopColor ===
+          getComputedStyle(document.querySelector('.tonebtn')).borderTopWidth + ' ' + getComputedStyle(document.querySelector('.tonebtn')).borderTopColor]""")
     pg.wait_for_timeout(250)
     v_level = pg.evaluate("+document.querySelector('#qbox').style.getPropertyValue('--lv') || 0")
     pg.screenshot(path=os.path.join(SHOTS, "voice-2-listening.png"))
@@ -507,7 +511,7 @@ print("home assistant: short pull [a tile, screen, launches]:", h_short, "| swip
 print("home assistant: not on the phone [toast, shown, launches]:", h_none, "| then the calendar [opens, left swipe on it: open, launches]:", h_cal)
 print("claude pause: [button, after a tap, after Sure, (paused: button, the line says paused, paused tags), after Resume, (resumed: button, tags)]:", p_pause)
 print("claude pause, PC asleep: [meta warns, (after Sure: button, switch, line says asleep), (after Resume all: button, switch), (after a restart: button, line)]:", p_asleep)
-print("voice: mic [shown empty, hint, shown with text, shown again]:", v_idle, "| tapped [on, hint, keyboard up, starts]:", v_start, "| ring level:", v_level)
+print("voice: mic [shown empty, hint, shown with text, shown again]:", v_idle, "| tapped [on, hint, keyboard up, starts, fill, ring, ring box, ring = Settings line]:", v_start, "| ring level:", v_level)
 print("voice: words [search, results shown, sections, mic, still on]:", v_words, "| mic again [stops, on, search, hint, results]:", v_stop)
 print("voice: all the way [search, on, first Google row, launched]:", v_full, "| nothing heard [toast, on, search]:", v_err)
 print("voice: Back [words before, used, on, search, results hidden, cancels]:", v_back, "| touch on the search [on, words, keyboard]:", v_touch, "| Atlas paused [on, hint]:", v_pause)

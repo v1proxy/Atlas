@@ -1068,15 +1068,16 @@ $("#q").addEventListener("keydown", e => {
 // ---- voice (1.9.0): the mic in the home search ------------------------------------------------------------------
 // Tap the mic and speak: the words fill the search while you say them, so apps, contacts, files and Google answer just
 // as they answer typing, and the last words stay when you stop. Nothing opens by itself. Android's speech service
-// (Google's) listens inside Atlas; the first time, Android asks to allow the microphone. It stops on its own when you
-// pause, and the mic again stops it at once, keeping what it heard. Back stops it and clears the search; a touch
+// (Google's) listens inside Atlas, in English; the first time, Android asks to allow the microphone. Short pauses don't
+// end it (1.9.1): it stops a moment after you finish, or at once with the mic again, keeping what it heard. Back stops
+// it and clears the search; a touch
 // anywhere else, the Home button or Atlas leaving the screen stops it and keeps the words.
 // VO.st: "off", "on" (listening), "ask" (Android's question about the microphone is up), "box" (Google's own voice box).
 const VO = { st: "off", heard: false };
 const VO_SAY = { 1: "No connection for voice right now", 2: "No connection for voice right now", 3: "The microphone is busy",
   4: "Google's voice service didn't answer", 6: "Didn't hear anything", 7: "Didn't catch that", 8: "Voice is busy, try again",
   9: "Voice needs the microphone", 10: "Voice is busy, try again", 11: "Google's voice service didn't answer",
-  12: "Voice doesn't speak this phone's language", 13: "Voice is still getting this phone's language", "-1": "No voice service on this phone" };
+  12: "Voice can't listen in English on this phone", 13: "English for voice is still downloading on this phone", "-1": "No voice service on this phone" };
 function qHint() { return L.screen === "apps" ? "Find an app, or search Google" : "Find an app or file, or search Google"; }
 function voicePaint() {
   const on = VO.st === "on", box = $("#qbox"), mic = $("#mic");
